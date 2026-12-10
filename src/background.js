@@ -37,6 +37,45 @@ let groupSyncChain = Promise.resolve();
 /** @type {Promise<void>} */
 let badgeSyncChain = Promise.resolve();
 
+/** @type {Promise<any>} */
+let settingsWriteChain = Promise.resolve();
+
+let pendingInternalSettingsWrites = 0;
+
+/**
+ * Sleeps for `ms` milliseconds.
+ * @param {number} ms
+ */
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Retries Chrome tab/tabGroup mutations when Chrome temporarily locks the tab strip
+ * (e.g. "Tabs cannot be edited right now (user may be dragging a tab).").
+ * @template T
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+async function retryOnTabEditLock(fn) {
+  const delays = [100, 200, 350, 550, 800];
+  let lastError;
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      const msg = String(error?.message || error || '');
+      const isEditLock = /cannot be edited right now|dragging/i.test(msg);
+      if (!isEditLock || attempt === delays.length) {
+        throw error;
+      }
+      await sleep(delays[attempt]);
+    }
+  }
+  throw lastError;
+}
+
 /**
  * Loads normalized extension settings from chrome.storage.local.
  */
@@ -50,22 +89,35 @@ async function getSettings() {
 }
 
 /**
- * Persists partial settings update and returns the full normalized settings.
+ * Persists partial settings update serially to prevent read-modify-write races.
  * @param {Partial<typeof DEFAULT_SETTINGS>} patch
  */
-async function updateSettings(patch) {
-  const current = await getSettings();
-  const next = normalizeSettings({ ...current, ...patch });
-  await chrome.storage.local.set({ [STORAGE_KEY]: next });
-  return next;
+function updateSettings(patch) {
+  const task = settingsWriteChain.then(async () => {
+    const current = await getSettings();
+    const next = normalizeSettings({ ...current, ...patch });
+    if (JSON.stringify(current) !== JSON.stringify(next)) {
+      pendingInternalSettingsWrites++;
+      try {
+        await chrome.storage.local.set({ [STORAGE_KEY]: next });
+      } catch (error) {
+        pendingInternalSettingsWrites = Math.max(0, pendingInternalSettingsWrites - 1);
+        throw error;
+      }
+    }
+    return next;
+  });
+  settingsWriteChain = task.catch(() => {});
+  return task;
 }
 
 /**
- * Loads persisted session state for managed Chrome tab groups.
+ * Loads persisted state for managed Chrome tab groups from chrome.storage.local
+ * (survives service worker restarts and extension reloads; stale IDs are pruned live).
  */
 async function getGroupState() {
   try {
-    const result = await chrome.storage.session.get(SESSION_GROUP_STATE_KEY);
+    const result = await chrome.storage.local.get(SESSION_GROUP_STATE_KEY);
     const state = result[SESSION_GROUP_STATE_KEY];
     if (state && typeof state === 'object') {
       return {
@@ -78,20 +130,20 @@ async function getGroupState() {
       };
     }
   } catch {
-    // Fallback if session storage is unavailable
+    // Fallback if local storage is unavailable
   }
   return { managedGroups: {}, movedTabs: {} };
 }
 
 /**
- * Saves managed tab group session state.
+ * Saves managed tab group state.
  * @param {{ managedGroups: Record<string, number>, movedTabs: Record<string, { previousGroupId: number, windowId: number }> }} state
  */
 async function saveGroupState(state) {
   try {
-    await chrome.storage.session.set({ [SESSION_GROUP_STATE_KEY]: state });
+    await chrome.storage.local.set({ [SESSION_GROUP_STATE_KEY]: state });
   } catch {
-    // Ignore storage session errors
+    // Ignore storage errors
   }
 }
 
@@ -271,37 +323,41 @@ async function updateBadgeNow(settings, tabsOverride) {
 }
 
 /**
- * Serializes Chrome Tab Group updates so concurrent events never create duplicate groups.
- * @param {ReturnType<typeof normalizeSettings>} settings
- * @param {chrome.tabs.Tab[]} [tabsOverride]
+ * Serializes Chrome Tab Group updates so concurrent events never race or use stale tab snapshots.
  */
-function queueTabGroupSync(settings, tabsOverride) {
+function queueTabGroupSync() {
   groupSyncChain = groupSyncChain
-    .then(() => syncTabGroupsNow(settings, tabsOverride))
-    .catch(() => {});
+    .then(() => syncTabGroupsNow())
+    .catch((error) => {
+      console.warn('[Highlight Noisy Tabs] Tab group sync failed:', error);
+    });
   return groupSyncChain;
 }
 
 /**
  * Optionally groups noisy tabs into a colored Chrome Tab Group and restores them when quiet.
- * @param {ReturnType<typeof normalizeSettings>} settings
- * @param {chrome.tabs.Tab[]} [tabsOverride]
+ * Always reads fresh settings and live tab/group state inside the serialized queue.
  */
-async function syncTabGroupsNow(settings, tabsOverride) {
+async function syncTabGroupsNow() {
   if (!chrome.tabGroups || !chrome.tabs.group || !chrome.tabs.ungroup) {
     return;
   }
 
-  const tabs = tabsOverride ?? (await chrome.tabs.query({}));
+  const [settings, tabs, existingGroups, state] = await Promise.all([
+    getSettings(),
+    chrome.tabs.query({}),
+    chrome.tabGroups.query({}).catch(() => []),
+    getGroupState(),
+  ]);
+
   const tabById = new Map(tabs.filter((t) => t.id != null).map((t) => [t.id, t]));
-  const state = await getGroupState();
+  const existingGroupById = new Map(existingGroups.map((g) => [g.id, g]));
   let stateChanged = false;
 
-  // Validate existing managed groups
-  const existingGroups = await chrome.tabGroups.query({}).catch(() => []);
-  const existingGroupIds = new Set(existingGroups.map((g) => g.id));
+  // Prune managed groups that no longer exist in Chrome
   for (const [winKey, groupId] of Object.entries(state.managedGroups)) {
-    if (!existingGroupIds.has(groupId)) {
+    const existing = existingGroupById.get(groupId);
+    if (!existing || String(existing.windowId) !== winKey) {
       delete state.managedGroups[winKey];
       stateChanged = true;
     }
@@ -327,83 +383,138 @@ async function syncTabGroupsNow(settings, tabsOverride) {
     const managedGroupId = state.managedGroups[String(tab.windowId)];
     if (managedGroupId !== undefined && tab.groupId === managedGroupId) {
       try {
-        if (
+        const prevGroup =
           info.previousGroupId !== undefined &&
           info.previousGroupId !== TAB_GROUP_ID_NONE &&
-          existingGroupIds.has(info.previousGroupId)
-        ) {
-          await chrome.tabs.group({ tabIds: tabId, groupId: info.previousGroupId });
+          info.previousGroupId !== managedGroupId
+            ? existingGroupById.get(info.previousGroupId)
+            : null;
+        if (prevGroup && prevGroup.windowId === tab.windowId) {
+          await retryOnTabEditLock(() =>
+            chrome.tabs.group({ tabIds: [tabId], groupId: info.previousGroupId })
+          );
         } else {
-          await chrome.tabs.ungroup(tabId);
+          await retryOnTabEditLock(() => chrome.tabs.ungroup([tabId]));
         }
-      } catch {
-        // Tab may have been closed or pinned in the meantime
+      } catch (error) {
+        console.warn('[Highlight Noisy Tabs] Failed to restore tab from audio group:', error);
       }
     }
     delete state.movedTabs[tabIdStr];
     stateChanged = true;
   }
 
-  // 2. Group currently noisy unpinned tabs when grouping is active
+  // 2. Group currently noisy unpinned tabs per window when grouping is active
   if (groupingActive) {
+    /** @type {Map<number, chrome.tabs.Tab[]>} */
+    const noisyByWindow = new Map();
     for (const tab of tabs) {
       if (tab.id == null || tab.pinned || !isTabNoisy(tab, settings)) {
         continue;
       }
-      const winKey = String(tab.windowId);
+      const list = noisyByWindow.get(tab.windowId);
+      if (list) {
+        list.push(tab);
+      } else {
+        noisyByWindow.set(tab.windowId, [tab]);
+      }
+    }
+
+    /** @type {Set<number>} */
+    const newlyCreatedGroupIds = new Set();
+
+    for (const [windowId, windowNoisyTabs] of noisyByWindow.entries()) {
+      const winKey = String(windowId);
       let groupId = state.managedGroups[winKey];
-      if (groupId !== undefined && !existingGroupIds.has(groupId)) {
+      if (groupId !== undefined && !existingGroupById.has(groupId)) {
         groupId = undefined;
         delete state.managedGroups[winKey];
         stateChanged = true;
       }
 
-      if (tab.groupId === groupId && groupId !== undefined) {
-        continue;
-      }
+      const tabsToGroup = windowNoisyTabs.filter(
+        (tab) => groupId === undefined || tab.groupId !== groupId
+      );
 
-      if (!state.movedTabs[String(tab.id)]) {
-        state.movedTabs[String(tab.id)] = {
-          previousGroupId: tab.groupId ?? TAB_GROUP_ID_NONE,
-          windowId: tab.windowId,
-        };
-        stateChanged = true;
-      }
+      if (tabsToGroup.length > 0) {
+        const tabIds = tabsToGroup.map((t) => t.id);
+        const previousGroupByTabId = new Map(
+          tabsToGroup.map((t) => [t.id, t.groupId ?? TAB_GROUP_ID_NONE])
+        );
+        try {
+          if (groupId !== undefined) {
+            await retryOnTabEditLock(() => chrome.tabs.group({ tabIds, groupId }));
+          } else {
+            let newGroupId;
+            try {
+              newGroupId = await retryOnTabEditLock(() =>
+                chrome.tabs.group({
+                  tabIds,
+                  createProperties: { windowId },
+                })
+              );
+            } catch {
+              // Fallback without createProperties if window context rejects it
+              newGroupId = await retryOnTabEditLock(() => chrome.tabs.group({ tabIds }));
+            }
+            state.managedGroups[winKey] = newGroupId;
+            existingGroupById.set(newGroupId, { id: newGroupId, windowId });
+            newlyCreatedGroupIds.add(newGroupId);
+            groupId = newGroupId;
+            stateChanged = true;
+          }
 
-      try {
-        if (groupId !== undefined) {
-          await chrome.tabs.group({ tabIds: tab.id, groupId });
-        } else {
-          const newGroupId = await chrome.tabs.group({
-            tabIds: tab.id,
-            createProperties: { windowId: tab.windowId },
-          });
-          state.managedGroups[winKey] = newGroupId;
-          existingGroupIds.add(newGroupId);
-          groupId = newGroupId;
-          stateChanged = true;
+          // Only record movedTabs after grouping actually succeeded
+          for (const tab of tabsToGroup) {
+            if (!state.movedTabs[String(tab.id)]) {
+              state.movedTabs[String(tab.id)] = {
+                previousGroupId: previousGroupByTabId.get(tab.id) ?? TAB_GROUP_ID_NONE,
+                windowId: tab.windowId,
+              };
+              stateChanged = true;
+            }
+          }
+        } catch (error) {
+          console.warn('[Highlight Noisy Tabs] Failed to group noisy tabs:', error);
         }
-      } catch {
-        // Ignore if tab cannot be grouped (e.g. closing/dragging)
       }
+    }
+
+    // Chromium's tab strip UI needs a brief beat after group creation so color/title paints reliably
+    if (newlyCreatedGroupIds.size > 0) {
+      await sleep(80);
     }
 
     // 3. Keep managed groups' visual title and color synced with settings
     for (const [winKey, groupId] of Object.entries(state.managedGroups)) {
-      if (!existingGroupIds.has(groupId)) {
+      if (!existingGroupById.has(groupId)) {
         delete state.managedGroups[winKey];
         stateChanged = true;
         continue;
       }
       try {
-        await chrome.tabGroups.update(groupId, {
-          title: settings.tabGroupTitle,
-          color: settings.tabGroupColor,
-          collapsed: false,
-        });
-      } catch {
-        delete state.managedGroups[winKey];
-        stateChanged = true;
+        await retryOnTabEditLock(() =>
+          chrome.tabGroups.update(groupId, {
+            title: settings.tabGroupTitle,
+            color: settings.tabGroupColor,
+            collapsed: false,
+          })
+        );
+      } catch (error) {
+        // Only forget the group if Chrome confirms it no longer exists
+        const stillExists =
+          typeof chrome.tabGroups.get === 'function'
+            ? await chrome.tabGroups
+                .get(groupId)
+                .then(() => true)
+                .catch(() => false)
+            : false;
+        if (!stillExists) {
+          delete state.managedGroups[winKey];
+          stateChanged = true;
+        } else {
+          console.warn('[Highlight Noisy Tabs] Failed to style tab group:', error);
+        }
       }
     }
   }
@@ -422,7 +533,7 @@ async function syncAllTabs() {
   await Promise.all([
     ...tabs.map((tab) => syncTabHighlight(tab, settings)),
     queueBadgeUpdate(settings, tabs),
-    queueTabGroupSync(settings, tabs),
+    queueTabGroupSync(),
   ]);
 }
 
@@ -597,10 +708,10 @@ function pauseAudioSourcesInFrame() {
 }
 
 /**
- * Moves a tab to the leftmost valid index in its window.
+ * Moves a tab (or its managed Audio tab group, keeping it grouped) to the leftmost valid index.
  * For unpinned tabs, that is right after any pinned tabs.
  * @param {chrome.tabs.Tab} tab
- * @returns {Promise<boolean>} true if the tab was moved
+ * @returns {Promise<boolean>} true if the tab or group was moved
  */
 async function moveTabToLeftmost(tab) {
   if (!tab?.id) {
@@ -608,60 +719,58 @@ async function moveTabToLeftmost(tab) {
   }
   const windowTabs = await chrome.tabs.query({ windowId: tab.windowId });
   const targetIndex = tab.pinned ? 0 : windowTabs.filter((t) => t.pinned).length;
+
+  // If the tab is inside our managed Audio group, move the group itself so Chrome doesn't ungroup it
+  if (!tab.pinned && tab.groupId !== undefined && tab.groupId !== TAB_GROUP_ID_NONE) {
+    const state = await getGroupState();
+    const managedGroupId = state.managedGroups[String(tab.windowId)];
+    if (
+      managedGroupId !== undefined &&
+      tab.groupId === managedGroupId &&
+      typeof chrome.tabGroups?.move === 'function'
+    ) {
+      const groupTabs = windowTabs.filter((t) => t.groupId === managedGroupId);
+      const minGroupIndex = groupTabs.reduce((min, t) => Math.min(min, t.index), Infinity);
+      if (minGroupIndex === targetIndex) {
+        return false;
+      }
+      await retryOnTabEditLock(() =>
+        chrome.tabGroups.move(managedGroupId, { index: targetIndex })
+      );
+      return true;
+    }
+  }
+
   if (tab.index === targetIndex) {
     return false;
   }
-  await chrome.tabs.move(tab.id, { index: targetIndex });
+  await retryOnTabEditLock(() => chrome.tabs.move(tab.id, { index: targetIndex }));
   return true;
 }
 
 /**
  * Automatically moves a tab (or its managed audio group) to the leftmost unpinned slot
  * when it begins playing audio and `autoMoveNoisyLeft` is enabled.
+ * Serialized on groupSyncChain so it always runs after tab grouping finishes.
  * @param {number} tabId
- * @param {ReturnType<typeof normalizeSettings>} settings
  */
-async function autoMoveNoisyTabLeft(tabId, settings) {
-  if (!settings.enabled || !settings.autoMoveNoisyLeft) {
-    return;
-  }
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab || tab.pinned || !isTabNoisy(tab, settings)) {
-    return;
-  }
-
-  const windowTabs = await chrome.tabs.query({ windowId: tab.windowId });
-  const targetIndex = windowTabs.filter((t) => t.pinned).length;
-
-  // If Tab Groups mode is also active and this tab is inside our managed Audio group,
-  // move the group itself to the far left (and place this tab first in the group)
-  // so grouping and auto-move work harmoniously without ungrouping.
-  if (settings.groupNoisyTabs && tab.groupId !== undefined && tab.groupId !== TAB_GROUP_ID_NONE) {
-    const state = await getGroupState();
-    const managedGroupId = state.managedGroups[String(tab.windowId)];
-    if (managedGroupId !== undefined && tab.groupId === managedGroupId) {
-      try {
-        if (typeof chrome.tabGroups?.move === 'function') {
-          await chrome.tabGroups.move(managedGroupId, { index: targetIndex });
-        }
-        const refreshed = await chrome.tabs.get(tab.id).catch(() => null);
-        if (refreshed && refreshed.index !== targetIndex) {
-          await chrome.tabs.move(tab.id, { index: targetIndex });
-        }
-      } catch {
-        // Ignore transient move errors (e.g. tab being dragged or closed)
+function queueAutoMoveNoisyTabLeft(tabId) {
+  groupSyncChain = groupSyncChain
+    .then(async () => {
+      const settings = await getSettings();
+      if (!settings.enabled || !settings.autoMoveNoisyLeft) {
+        return;
       }
-      return;
-    }
-  }
-
-  try {
-    if (tab.index !== targetIndex) {
-      await chrome.tabs.move(tab.id, { index: targetIndex });
-    }
-  } catch {
-    // Ignore transient move errors
-  }
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab || tab.pinned || !isTabNoisy(tab, settings)) {
+        return;
+      }
+      await moveTabToLeftmost(tab);
+    })
+    .catch((error) => {
+      console.warn('[Highlight Noisy Tabs] Auto-move left failed:', error);
+    });
+  return groupSyncChain;
 }
 
 // --- Event Listeners ---
@@ -710,10 +819,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     const allTabs = await chrome.tabs.query({});
     await Promise.all([
       queueBadgeUpdate(settings, allTabs),
-      queueTabGroupSync(settings, allTabs),
+      queueTabGroupSync(),
     ]);
     if (changeInfo.audible === true && settings.enabled && settings.autoMoveNoisyLeft) {
-      await autoMoveNoisyTabLeft(tabId, settings);
+      await queueAutoMoveNoisyTabLeft(tabId);
     }
   }
 });
@@ -724,15 +833,27 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   const allTabs = await chrome.tabs.query({});
   await Promise.all([
     queueBadgeUpdate(settings, allTabs),
-    queueTabGroupSync(settings, allTabs),
+    queueTabGroupSync(),
   ]);
 });
+
+if (chrome.tabs.onAttached) {
+  chrome.tabs.onAttached.addListener(() => {
+    queueTabGroupSync();
+  });
+}
+
+if (chrome.tabGroups?.onRemoved) {
+  chrome.tabGroups.onRemoved.addListener(() => {
+    queueTabGroupSync();
+  });
+}
 
 chrome.tabs.onReplaced.addListener(async (addedTabId) => {
   try {
     const [tab, settings] = await Promise.all([chrome.tabs.get(addedTabId), getSettings()]);
     await syncTabHighlight(tab, settings);
-    await queueBadgeUpdate(settings);
+    await Promise.all([queueBadgeUpdate(settings), queueTabGroupSync()]);
   } catch {
     // Tab gone
   }
@@ -740,6 +861,10 @@ chrome.tabs.onReplaced.addListener(async (addedTabId) => {
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === 'local' && changes[STORAGE_KEY]) {
+    if (pendingInternalSettingsWrites > 0) {
+      pendingInternalSettingsWrites--;
+      return;
+    }
     syncAllTabs().catch(() => {});
   }
 });
@@ -823,7 +948,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const allTabs = await chrome.tabs.query({});
       await Promise.all([
         queueBadgeUpdate(settings, allTabs),
-        queueTabGroupSync(settings, allTabs),
+        queueTabGroupSync(),
       ]);
       const state = await buildPopupState();
       sendResponse({ ok: true, pausedCount, state });
@@ -842,7 +967,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const allTabs = await chrome.tabs.query({});
       await Promise.all([
         queueBadgeUpdate(settings, allTabs),
-        queueTabGroupSync(settings, allTabs),
+        queueTabGroupSync(),
       ]);
       const state = await buildPopupState();
       sendResponse({ ok: true, state });

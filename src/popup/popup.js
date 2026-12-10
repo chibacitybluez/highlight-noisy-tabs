@@ -22,6 +22,7 @@ let appState = {
 let prefixDebounceTimer = null;
 let groupTitleDebounceTimer = null;
 let toastTimer = null;
+let settingsRequestSeq = 0;
 
 const ICONS = {
   moveLeft:
@@ -452,11 +453,12 @@ function renderAll() {
 // --- Settings persistence ---
 
 async function patchSettings(patch) {
+  const reqSeq = ++settingsRequestSeq;
   // Optimistic local UI update for crisp responsiveness
   appState.settings = { ...appState.settings, ...patch };
   renderAll();
   const res = await sendRuntimeMessage({ type: 'UPDATE_SETTINGS', patch });
-  if (res?.ok && res.state) {
+  if (reqSeq === settingsRequestSeq && res?.ok && res.state) {
     appState = res.state;
     renderAll();
   }
