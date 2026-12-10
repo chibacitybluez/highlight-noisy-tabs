@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="de">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Highlight Noisy Tabs</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- Header -->
+      <header class="header">
+        <div class="brand">
+          <img class="brand-icon" src="../../icons/icon-48.png" alt="" width="28" height="28" />
+          <div class="brand-text">
+            <h1>Highlight Noisy Tabs</h1>
+            <div class="status-line">
+              <span id="statusDot" class="status-dot"></span>
+              <span id="statusText">Lade Status…</span>
+            </div>
+          </div>
+        </div>
+        <label class="switch" title="Hervorhebung aktivieren / pausieren">
+          <input type="checkbox" id="masterToggle" />
+          <span class="slider"></span>
+        </label>
+      </header>
+
+      <!-- Navigation -->
+      <nav class="tabs-nav" role="tablist">
+        <button
+          id="navTabsBtn"
+          class="nav-btn active"
+          type="button"
+          role="tab"
+          aria-selected="true"
+          data-view="tabs"
+        >
+          <span>Audio-Tabs</span>
+          <span id="navCountBadge" class="count-pill hidden">0</span>
+        </button>
+        <button
+          id="navSettingsBtn"
+          class="nav-btn"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          data-view="settings"
+        >
+          <span>Einstellungen</span>
+        </button>
+      </nav>
+
+      <!-- View 1: Active Audio Tabs -->
+      <main id="viewTabs" class="view active">
+        <div id="pausedBanner" class="banner hidden">
+          <span>Hervorhebung ist aktuell pausiert.</span>
+          <button id="resumeBtn" class="link-btn" type="button">Aktivieren</button>
+        </div>
+
+        <div id="quickActions" class="quick-actions hidden">
+          <button id="muteAllBtn" class="btn btn-danger hidden" type="button">
+            Alle stummschalten
+          </button>
+          <button id="unmuteAllBtn" class="btn btn-subtle hidden" type="button">
+            Alle entstummen
+          </button>
+        </div>
+
+        <section id="noisySection" class="tab-section hidden">
+          <h2 class="section-title">Spielen gerade Audio ab</h2>
+          <ul id="noisyList" class="tab-list"></ul>
+        </section>
+
+        <section id="mutedSection" class="tab-section hidden">
+          <h2 class="section-title">Stummgeschaltet</h2>
+          <ul id="mutedList" class="tab-list"></ul>
+        </section>
+
+        <div id="emptyState" class="empty-state hidden">
+          <div class="empty-icon" aria-hidden="true">🔇</div>
+          <p class="empty-title">Aktuell spielt kein Tab Audio ab</p>
+          <p class="empty-desc">
+            Sobald ein Tab Ton wiedergibt, wird er automatisch in der Tab-Leiste hervorgehoben und
+            erscheint hier zur Schnellsteuerung.
+          </p>
+        </div>
+
+        <div id="actionToast" class="toast hidden" role="status" aria-live="polite"></div>
+      </main>
+
+      <!-- View 2: Settings -->
+      <main id="viewSettings" class="view hidden">
+        <!-- Live Tab Preview -->
+        <section class="preview-card">
+          <div class="preview-label">Live-Vorschau in der Tab-Leiste</div>
+          <div class="chrome-tab-bar">
+            <div id="previewGroupPill" class="chrome-group-pill hidden">🔊 Audio</div>
+            <div id="previewTab" class="chrome-tab">
+              <span id="previewFavicon" class="preview-favicon"></span>
+              <span id="previewTitle" class="preview-title">🔊 Lo-Fi Beats – YouTube</span>
+              <span class="preview-close" aria-hidden="true">×</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Favicon Highlighting -->
+        <section class="card">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Favicon hervorheben</div>
+              <div class="setting-desc">Auch bei vielen offenen Tabs sofort sichtbar</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="highlightFaviconToggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div id="faviconSubOptions" class="sub-options">
+            <div class="field-group">
+              <label class="field-label">Icon-Stil</label>
+              <div class="segmented" role="radiogroup">
+                <button
+                  type="button"
+                  class="seg-btn"
+                  data-favicon-style="speaker"
+                  id="styleSpeakerBtn"
+                >
+                  Lautsprecher-Badge
+                </button>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  data-favicon-style="overlay"
+                  id="styleOverlayBtn"
+                >
+                  Original + Rahmen
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-row compact">
+              <div class="setting-info">
+                <div class="setting-title">Pulsierende Animation</div>
+                <div class="setting-desc">Sanftes Leuchten lenkt sofort den Blick</div>
+              </div>
+              <label class="switch switch-sm">
+                <input type="checkbox" id="pulseFaviconToggle" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label">Akzentfarbe</label>
+              <div id="accentSwatches" class="swatches"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Title Prefix -->
+        <section class="card">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Tab-Titel markieren</div>
+              <div class="setting-desc">Zeigt ein auffälliges Präfix vor dem Titel</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="highlightTitleToggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div id="titleSubOptions" class="sub-options">
+            <div class="field-group">
+              <label class="field-label" for="titlePrefixInput">Präfix</label>
+              <div class="prefix-row">
+                <div id="prefixPresets" class="chip-row"></div>
+                <input
+                  id="titlePrefixInput"
+                  class="text-input"
+                  type="text"
+                  maxlength="20"
+                  placeholder="z. B. 🔊 "
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Chrome Tab Groups -->
+        <section class="card">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Farbige Tab-Gruppe</div>
+              <div class="setting-desc">
+                Fasst laute Tabs in einer farbigen Chrome-Gruppe zusammen und löst sie danach wieder
+                auf
+              </div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="groupNoisyTabsToggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div id="groupSubOptions" class="sub-options">
+            <div class="field-group">
+              <label class="field-label" for="tabGroupTitleInput">Gruppenname</label>
+              <input
+                id="tabGroupTitleInput"
+                class="text-input"
+                type="text"
+                maxlength="24"
+                placeholder="🔊 Audio"
+              />
+            </div>
+            <div class="field-group">
+              <label class="field-label">Gruppenfarbe</label>
+              <div id="groupColorSwatches" class="swatches"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Additional Options -->
+        <section class="card">
+          <div class="setting-row compact">
+            <div class="setting-info">
+              <div class="setting-title">Automatisch ganz nach links schieben</div>
+              <div class="setting-desc">
+                Verschiebt Tabs automatisch ganz nach links, sobald sie beginnen Audio abzuspielen
+              </div>
+            </div>
+            <label class="switch switch-sm">
+              <input type="checkbox" id="autoMoveNoisyLeftToggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="divider"></div>
+          <div class="setting-row compact">
+            <div class="setting-info">
+              <div class="setting-title">Stumme Tabs ignorieren</div>
+              <div class="setting-desc">Hervorhebung entfernen, wenn ein Tab stumm ist</div>
+            </div>
+            <label class="switch switch-sm">
+              <input type="checkbox" id="ignoreMutedToggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="divider"></div>
+          <div class="setting-row compact">
+            <div class="setting-info">
+              <div class="setting-title">Zähler am Erweiterungs-Icon</div>
+              <div class="setting-desc">Zeigt Anzahl der aktiven Audio-Tabs als Badge</div>
+            </div>
+            <label class="switch switch-sm">
+              <input type="checkbox" id="showBadgeCountToggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
