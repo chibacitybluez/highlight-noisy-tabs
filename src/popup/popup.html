@@ -109,7 +109,10 @@
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-title">Favicon hervorheben</div>
-              <div class="setting-desc">Auch bei vielen offenen Tabs sofort sichtbar</div>
+              <div class="setting-desc">
+                Ersetzt oder umrahmt das Favicon (bei sehr schmalen/angepinnten Tabs zeigt Chrome
+                stattdessen sein eigenes Lautsprecher-Symbol)
+              </div>
             </div>
             <label class="switch">
               <input type="checkbox" id="highlightFaviconToggle" />
@@ -258,6 +261,24 @@
               <span class="slider"></span>
             </label>
           </div>
+        </section>
+
+        <!-- Keyboard Shortcuts -->
+        <section class="card">
+          <div class="setting-row compact">
+            <div class="setting-info">
+              <div class="setting-title">Tastenkürzel (Shortcuts)</div>
+              <div class="setting-desc">
+                Direkt über Chrome anpassbar – auch global außerhalb von Chrome
+              </div>
+            </div>
+          </div>
+
+          <ul id="shortcutsList" class="shortcuts-list"></ul>
+
+          <button id="openShortcutsBtn" class="btn btn-subtle" type="button">
+            Shortcuts in Chrome festlegen ↗
+          </button>
         </section>
       </main>
     </div>

@@ -8,6 +8,16 @@
   const RESTORE_ATTR = 'data-noisy-tab-restore';
   const PULSE_INTERVAL_MS = 900;
   const CANVAS_SIZE = 64;
+  const TINY_PNG_DATA_URL =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
+  const ACCENT_HEX_TO_BADGE_NAME = {
+    '#ef4444': 'red',
+    '#f97316': 'orange',
+    '#ec4899': 'pink',
+    '#eab308': 'yellow',
+    '#22c55e': 'green',
+  };
 
   let isActive = false;
   let currentPrefix = '';
@@ -24,6 +34,65 @@
   let pulseFrames = [];
   let pulseIndex = 0;
   let renderGeneration = 0;
+  let dataUrlAllowedPromise = null;
+
+  function isExtensionContextValid() {
+    try {
+      return Boolean(chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
+  function checkDataUrlAllowedByCsp() {
+    if (dataUrlAllowedPromise) {
+      return dataUrlAllowedPromise;
+    }
+    if (typeof Image !== 'function') {
+      dataUrlAllowedPromise = Promise.resolve(true);
+      return dataUrlAllowedPromise;
+    }
+    dataUrlAllowedPromise = new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      const timer = setTimeout(() => done(false), 600);
+      try {
+        const img = new Image();
+        img.onload = () => {
+          clearTimeout(timer);
+          done(true);
+        };
+        img.onerror = () => {
+          clearTimeout(timer);
+          done(false);
+        };
+        img.src = TINY_PNG_DATA_URL;
+      } catch {
+        clearTimeout(timer);
+        done(false);
+      }
+    });
+    return dataUrlAllowedPromise;
+  }
+
+  function getBundledSpeakerFrames(accentColor, wantPulse) {
+    if (!chrome.runtime || typeof chrome.runtime.getURL !== 'function') {
+      return null;
+    }
+    const name = ACCENT_HEX_TO_BADGE_NAME[String(accentColor || '').toLowerCase()] || 'red';
+    try {
+      const f0 = chrome.runtime.getURL(`icons/badges/speaker-${name}-0.png`);
+      if (!wantPulse) return [f0];
+      const f1 = chrome.runtime.getURL(`icons/badges/speaker-${name}-1.png`);
+      return [f0, f1];
+    } catch {
+      return null;
+    }
+  }
 
   // --- Color helpers ---
 
@@ -325,17 +394,26 @@
     const wantPulse = Boolean(settings.pulseFavicon);
 
     if (settings.faviconStyle === 'overlay' && faviconDataUrl) {
-      try {
-        const img = await loadImage(faviconDataUrl);
-        const f0 = renderOverlayFrame(img, accent, false);
-        if (f0) {
-          if (!wantPulse) return [f0];
-          const f1 = renderOverlayFrame(img, accent, true);
-          return f1 ? [f0, f1] : [f0];
+      const dataUrlAllowed = await checkDataUrlAllowedByCsp();
+      if (dataUrlAllowed) {
+        try {
+          const img = await loadImage(faviconDataUrl);
+          const f0 = renderOverlayFrame(img, accent, false);
+          if (f0) {
+            if (!wantPulse) return [f0];
+            const f1 = renderOverlayFrame(img, accent, true);
+            return f1 ? [f0, f1] : [f0];
+          }
+        } catch {
+          // Fall back to CSP-safe bundled speaker badge
         }
-      } catch {
-        // Fallback to high-visibility speaker badge
       }
+    }
+
+    // Prefer bundled web-accessible extension PNGs — immune to page img-src CSP restrictions
+    const bundled = getBundledSpeakerFrames(accent, wantPulse);
+    if (bundled && bundled.length > 0) {
+      return bundled;
     }
 
     const f0 = renderSpeakerFrame(accent, false);
@@ -354,14 +432,11 @@
     if (node.hasAttribute(ICON_ATTR) || node.hasAttribute(RESTORE_ATTR)) {
       return false;
     }
-    const rel = (node.getAttribute('rel') || '').toLowerCase();
-    if (!/\bicon\b/.test(rel)) {
-      return false;
-    }
-    if (rel.includes('apple-touch-icon') || rel.includes('mask-icon')) {
-      return false;
-    }
-    return true;
+    const relTokens = (node.getAttribute('rel') || '')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    return relTokens.includes('icon');
   }
 
   function stopPulseTimer() {
@@ -382,8 +457,17 @@
     document.querySelectorAll(`link[${RESTORE_ATTR}]`).forEach((el) => el.remove());
   }
 
+  function removeStaleInjectedLinks() {
+    document.querySelectorAll(`link[${ICON_ATTR}]`).forEach((el) => {
+      if (el !== injectedIconLink) {
+        el.remove();
+      }
+    });
+  }
+
   function detachExistingFavicons() {
     removeRestoreLinks();
+    removeStaleInjectedLinks();
     const links = Array.from(document.querySelectorAll('link[rel]')).filter(isOriginalFaviconLink);
     if (links.length > 0) {
       hadOriginalIconLinks = true;
@@ -394,12 +478,48 @@
     }
   }
 
+  function mountInjectedFavicon(href) {
+    const head = document.head || document.documentElement;
+    if (!head || !href) return;
+
+    // Remove any stray page icons that may have appeared
+    const strayLinks = Array.from(document.querySelectorAll('link[rel]')).filter(
+      isOriginalFaviconLink
+    );
+    for (const link of strayLinks) {
+      savedIconLinks.push(link);
+      hadOriginalIconLinks = true;
+      link.remove();
+    }
+
+    // Create a fresh <link> with href set BEFORE appending so Chrome's FaviconDriver always repaints
+    const nextLink = document.createElement('link');
+    nextLink.rel = 'icon';
+    nextLink.type = 'image/png';
+    nextLink.setAttribute(ICON_ATTR, 'true');
+    nextLink.href = href;
+
+    const prevLink = injectedIconLink;
+    injectedIconLink = nextLink;
+    head.appendChild(nextLink);
+
+    if (prevLink && prevLink !== nextLink) {
+      prevLink.remove();
+    }
+    removeStaleInjectedLinks();
+  }
+
   function attachIconObserver() {
     disconnectIconObserver();
     const head = document.head || document.documentElement;
     if (!head) return;
 
     iconObserver = new MutationObserver((mutations) => {
+      if (!isExtensionContextValid()) {
+        stopPulseTimer();
+        disconnectIconObserver();
+        return;
+      }
       if (!faviconActive) return;
       for (const m of mutations) {
         for (const node of m.addedNodes) {
@@ -444,29 +564,24 @@
       attachIconObserver();
     }
 
-    if (!injectedIconLink) {
-      injectedIconLink = document.createElement('link');
-      injectedIconLink.rel = 'icon';
-      injectedIconLink.type = 'image/png';
-      injectedIconLink.setAttribute(ICON_ATTR, 'true');
-      head.appendChild(injectedIconLink);
-    } else if (!injectedIconLink.isConnected) {
-      head.appendChild(injectedIconLink);
-    }
-
     stopPulseTimer();
     pulseFrames = frames;
     pulseIndex = 0;
-    injectedIconLink.href = pulseFrames[0];
+    mountInjectedFavicon(pulseFrames[0]);
 
     if (pulseFrames.length > 1) {
       pulseTimer = setInterval(() => {
-        if (!faviconActive || !injectedIconLink || pulseFrames.length < 2) {
+        if (!isExtensionContextValid()) {
+          stopPulseTimer();
+          disconnectIconObserver();
+          return;
+        }
+        if (!faviconActive || pulseFrames.length < 2) {
           stopPulseTimer();
           return;
         }
         pulseIndex = (pulseIndex + 1) % pulseFrames.length;
-        injectedIconLink.href = pulseFrames[pulseIndex];
+        mountInjectedFavicon(pulseFrames[pulseIndex]);
       }, PULSE_INTERVAL_MS);
     }
   }

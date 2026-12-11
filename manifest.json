@@ -48,10 +48,56 @@
       "128": "icons/icon-128.png"
     }
   },
+  "commands": {
+    "jump-to-noisy-tab": {
+      "suggested_key": {
+        "default": "Alt+Shift+A",
+        "mac": "Alt+Shift+A"
+      },
+      "description": "Zum nächsten spielenden Tab wechseln"
+    },
+    "pause-all-noisy-tabs": {
+      "suggested_key": {
+        "default": "Alt+Shift+P",
+        "mac": "Alt+Shift+P"
+      },
+      "description": "Alle spielenden Audioquellen pausieren"
+    },
+    "toggle-mute-all-noisy": {
+      "suggested_key": {
+        "default": "Alt+Shift+M",
+        "mac": "Alt+Shift+M"
+      },
+      "description": "Alle spielenden Tabs stumm- oder lautschalten"
+    },
+    "move-noisy-tabs-left": {
+      "suggested_key": {
+        "default": "Alt+Shift+L",
+        "mac": "Alt+Shift+L"
+      },
+      "description": "Spielende Tabs ganz nach links verschieben"
+    },
+    "toggle-highlighting": {
+      "description": "Hervorhebung aktivieren / pausieren"
+    },
+    "_execute_action": {
+      "description": "Popup-Fenster öffnen"
+    }
+  },
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
-  }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "icons/badges/*.png"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
+    }
+  ]
 }

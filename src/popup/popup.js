@@ -86,6 +86,17 @@ const el = {
   autoMoveNoisyLeftToggle: document.getElementById('autoMoveNoisyLeftToggle'),
   ignoreMutedToggle: document.getElementById('ignoreMutedToggle'),
   showBadgeCountToggle: document.getElementById('showBadgeCountToggle'),
+  shortcutsList: document.getElementById('shortcutsList'),
+  openShortcutsBtn: document.getElementById('openShortcutsBtn'),
+};
+
+const COMMAND_FALLBACK_LABELS = {
+  _execute_action: 'Popup-Fenster öffnen',
+  'jump-to-noisy-tab': 'Zum nächsten spielenden Tab wechseln',
+  'pause-all-noisy-tabs': 'Alle spielenden Audioquellen pausieren',
+  'toggle-mute-all-noisy': 'Alle spielenden Tabs stumm- oder lautschalten',
+  'move-noisy-tabs-left': 'Spielende Tabs ganz nach links verschieben',
+  'toggle-highlighting': 'Hervorhebung aktivieren / pausieren',
 };
 
 // --- Helpers ---
@@ -599,6 +610,47 @@ function initControls() {
   el.showBadgeCountToggle.addEventListener('change', () => {
     patchSettings({ showBadgeCount: el.showBadgeCountToggle.checked });
   });
+
+  // Keyboard shortcuts
+  el.openShortcutsBtn.addEventListener('click', () => {
+    sendRuntimeMessage({ type: 'OPEN_SHORTCUTS_SETTINGS' }).then(() => window.close());
+  });
+}
+
+async function renderShortcuts() {
+  if (!el.shortcutsList || !chrome.commands || typeof chrome.commands.getAll !== 'function') {
+    return;
+  }
+  try {
+    const commands = await chrome.commands.getAll();
+    el.shortcutsList.innerHTML = '';
+    for (const cmd of commands) {
+      const li = document.createElement('li');
+      li.className = 'shortcut-row';
+
+      const label = document.createElement('span');
+      label.className = 'shortcut-label';
+      label.textContent =
+        (cmd.description && cmd.description.trim()) ||
+        COMMAND_FALLBACK_LABELS[cmd.name] ||
+        cmd.name;
+
+      const kbd = document.createElement('kbd');
+      if (cmd.shortcut) {
+        kbd.className = 'shortcut-kbd';
+        kbd.textContent = cmd.shortcut;
+      } else {
+        kbd.className = 'shortcut-kbd empty';
+        kbd.textContent = 'Nicht belegt';
+      }
+
+      li.appendChild(label);
+      li.appendChild(kbd);
+      el.shortcutsList.appendChild(li);
+    }
+  } catch {
+    // Ignore if commands API is unavailable
+  }
 }
 
 async function refreshState() {
@@ -628,3 +680,4 @@ chrome.tabs.onMoved.addListener(() => {
 
 initControls();
 refreshState();
+renderShortcuts();

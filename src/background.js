@@ -10,6 +10,7 @@ import {
 const TAB_GROUP_ID_NONE = chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
 const MAX_FAVICON_BYTES = 256 * 1024;
 const MAX_FAVICON_CACHE_SIZE = 64;
+const SHORTCUT_MUTED_TABS_KEY = 'noisyTabsShortcutMutedIds';
 
 /** @type {Map<string, string | null>} */
 const faviconDataUrlCache = new Map();
@@ -162,6 +163,39 @@ function arrayBufferToBase64(buffer) {
 }
 
 /**
+ * Infers an image MIME type when a server responds with a generic content-type like
+ * application/octet-stream for /favicon.ico or PNG/SVG favicons.
+ * @param {string} headerType
+ * @param {string} url
+ * @param {Uint8Array} bytes
+ */
+function inferImageMimeType(headerType, url, bytes) {
+  if (headerType.startsWith('image/')) {
+    return headerType;
+  }
+  if (bytes.length >= 4) {
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return 'image/png';
+    }
+    if (bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00) {
+      return 'image/x-icon';
+    }
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return 'image/jpeg';
+    }
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+      return 'image/gif';
+    }
+  }
+  const lower = url.toLowerCase().split('?')[0];
+  if (lower.endsWith('.ico')) return 'image/x-icon';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return null;
+}
+
+/**
  * Fetches a tab's favicon URL from the background worker to avoid page CORS taint.
  * @param {string | undefined} url
  * @returns {Promise<string | null>}
@@ -190,15 +224,16 @@ async function fetchFaviconDataUrl(url) {
     if (!response.ok) {
       return null;
     }
-    const contentType = (response.headers.get('content-type') || 'image/png').split(';')[0].trim();
-    if (!contentType.startsWith('image/')) {
-      return null;
-    }
+    const headerType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     const buffer = await response.arrayBuffer();
     if (buffer.byteLength === 0 || buffer.byteLength > MAX_FAVICON_BYTES) {
       return null;
     }
-    const dataUrl = `data:${contentType};base64,${arrayBufferToBase64(buffer)}`;
+    const mimeType = inferImageMimeType(headerType, url, new Uint8Array(buffer));
+    if (!mimeType) {
+      return null;
+    }
+    const dataUrl = `data:${mimeType};base64,${arrayBufferToBase64(buffer)}`;
     if (faviconDataUrlCache.size >= MAX_FAVICON_CACHE_SIZE) {
       const oldestKey = faviconDataUrlCache.keys().next().value;
       if (oldestKey !== undefined) {
@@ -212,6 +247,12 @@ async function fetchFaviconDataUrl(url) {
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+function isRealWebsiteFaviconUrl(url) {
+  return (
+    typeof url === 'string' && (url.startsWith('http://') || url.startsWith('https://'))
+  );
 }
 
 /**
@@ -230,10 +271,9 @@ async function syncTabHighlight(tab, settings) {
   const shouldHighlight = settings.enabled && isTabNoisy(tab, settings);
   let faviconDataUrl = null;
   if (shouldHighlight && settings.highlightFavicon && settings.faviconStyle === 'overlay') {
-    const sourceFaviconUrl =
-      tab.favIconUrl && !tab.favIconUrl.startsWith('data:')
-        ? tab.favIconUrl
-        : originalTabFavicons.get(tab.id);
+    const sourceFaviconUrl = isRealWebsiteFaviconUrl(tab.favIconUrl)
+      ? tab.favIconUrl
+      : originalTabFavicons.get(tab.id);
     faviconDataUrl = await fetchFaviconDataUrl(sourceFaviconUrl);
   }
 
@@ -557,10 +597,9 @@ async function buildPopupState() {
 
   const mapTab = (tab) => {
     rememberOriginalFavicon(tab);
-    const displayFavIconUrl =
-      tab.favIconUrl && !tab.favIconUrl.startsWith('data:')
-        ? tab.favIconUrl
-        : (tab.id != null ? originalTabFavicons.get(tab.id) : '') || '';
+    const displayFavIconUrl = isRealWebsiteFaviconUrl(tab.favIconUrl)
+      ? tab.favIconUrl
+      : (tab.id != null ? originalTabFavicons.get(tab.id) : '') || '';
     const leftmostIndex = tab.pinned ? 0 : pinnedCountByWindow.get(tab.windowId) || 0;
     return {
       id: tab.id,
@@ -773,7 +812,168 @@ function queueAutoMoveNoisyTabLeft(tabId) {
   return groupSyncChain;
 }
 
+/**
+ * Handles registered Chrome keyboard shortcut commands (`manifest.json` -> `commands`).
+ * @param {string} command
+ */
+async function handleCommand(command) {
+  const settings = await getSettings();
+
+  if (command === 'jump-to-noisy-tab') {
+    const [tabs, lastWin] = await Promise.all([
+      chrome.tabs.query({}),
+      chrome.windows.getLastFocused().catch(() => null),
+    ]);
+    const currentWinId = lastWin?.id ?? null;
+    const noisy = tabs
+      .filter((t) => t.id != null && isTabNoisy(t, settings))
+      .sort((a, b) => {
+        const aCur = a.windowId === currentWinId ? 0 : 1;
+        const bCur = b.windowId === currentWinId ? 0 : 1;
+        if (aCur !== bCur) return aCur - bCur;
+        if (a.windowId !== b.windowId) return a.windowId - b.windowId;
+        return a.index - b.index;
+      });
+    if (noisy.length === 0) return;
+
+    const activeTab = tabs.find((t) => t.active && t.windowId === currentWinId);
+    const activeIdx = activeTab ? noisy.findIndex((t) => t.id === activeTab.id) : -1;
+    const target = noisy[(activeIdx + 1) % noisy.length];
+
+    await chrome.windows.update(target.windowId, { focused: true }).catch(() => {});
+    await chrome.tabs.update(target.id, { active: true }).catch(() => {});
+    return;
+  }
+
+  if (command === 'pause-all-noisy-tabs') {
+    const tabs = await chrome.tabs.query({});
+    const targets = tabs.filter(
+      (t) => t.id != null && isTabNoisy(t, settings) && isInjectableUrl(t.url)
+    );
+    if (targets.length === 0) return;
+
+    await Promise.all(
+      targets.map((tab) =>
+        chrome.scripting
+          .executeScript({
+            target: { tabId: tab.id, allFrames: true },
+            world: 'MAIN',
+            func: pauseAudioSourcesInFrame,
+          })
+          .catch(() => {})
+      )
+    );
+    await sleep(150);
+    await syncAllTabs();
+    return;
+  }
+
+  if (command === 'toggle-mute-all-noisy') {
+    const tabs = await chrome.tabs.query({});
+    const noisy = tabs.filter((t) => t.id != null && isTabNoisy(t, settings));
+
+    if (noisy.length > 0) {
+      const ids = noisy.map((t) => t.id);
+      await chrome.storage.local.set({ [SHORTCUT_MUTED_TABS_KEY]: ids }).catch(() => {});
+      await Promise.all(ids.map((id) => chrome.tabs.update(id, { muted: true }).catch(() => {})));
+    } else {
+      const stored = await chrome.storage.local.get(SHORTCUT_MUTED_TABS_KEY).catch(() => ({}));
+      const savedIds = Array.isArray(stored[SHORTCUT_MUTED_TABS_KEY])
+        ? new Set(stored[SHORTCUT_MUTED_TABS_KEY])
+        : new Set();
+      const mutedTabs = tabs.filter((t) => t.id != null && Boolean(t.mutedInfo?.muted));
+      const savedStillMuted = mutedTabs.filter((t) => savedIds.has(t.id));
+      const toUnmute = savedStillMuted.length > 0 ? savedStillMuted : mutedTabs;
+
+      await Promise.all(
+        toUnmute.map((t) => chrome.tabs.update(t.id, { muted: false }).catch(() => {}))
+      );
+      await chrome.storage.local.set({ [SHORTCUT_MUTED_TABS_KEY]: [] }).catch(() => {});
+    }
+
+    await syncAllTabs();
+    return;
+  }
+
+  if (command === 'move-noisy-tabs-left') {
+    groupSyncChain = groupSyncChain
+      .then(async () => {
+        const [liveSettings, tabs, state] = await Promise.all([
+          getSettings(),
+          chrome.tabs.query({}),
+          getGroupState(),
+        ]);
+
+        /** @type {Map<number, chrome.tabs.Tab[]>} */
+        const byWindow = new Map();
+        for (const tab of tabs) {
+          const list = byWindow.get(tab.windowId);
+          if (list) list.push(tab);
+          else byWindow.set(tab.windowId, [tab]);
+        }
+
+        for (const [windowId, winTabs] of byWindow.entries()) {
+          const pinnedCount = winTabs.filter((t) => t.pinned).length;
+          const noisyUnpinned = winTabs
+            .filter((t) => t.id != null && !t.pinned && isTabNoisy(t, liveSettings))
+            .sort((a, b) => a.index - b.index);
+          if (noisyUnpinned.length === 0) continue;
+
+          const managedGroupId = state.managedGroups[String(windowId)];
+          let nextSlot = pinnedCount;
+
+          if (
+            liveSettings.groupNoisyTabs &&
+            managedGroupId !== undefined &&
+            typeof chrome.tabGroups?.move === 'function'
+          ) {
+            const groupedNoisy = noisyUnpinned.filter((t) => t.groupId === managedGroupId);
+            if (groupedNoisy.length > 0) {
+              const minIdx = groupedNoisy.reduce((m, t) => Math.min(m, t.index), Infinity);
+              if (minIdx !== nextSlot) {
+                await retryOnTabEditLock(() =>
+                  chrome.tabGroups.move(managedGroupId, { index: nextSlot })
+                ).catch(() => {});
+              }
+              nextSlot += groupedNoisy.length;
+            }
+          }
+
+          const remaining = noisyUnpinned.filter(
+            (t) => !(liveSettings.groupNoisyTabs && managedGroupId !== undefined && t.groupId === managedGroupId)
+          );
+          for (const tab of remaining) {
+            if (tab.index !== nextSlot) {
+              await retryOnTabEditLock(() => chrome.tabs.move(tab.id, { index: nextSlot })).catch(
+                () => {}
+              );
+            }
+            nextSlot++;
+          }
+        }
+      })
+      .catch((error) => {
+        console.warn('[Highlight Noisy Tabs] Shortcut move-left failed:', error);
+      });
+    await groupSyncChain;
+    return;
+  }
+
+  if (command === 'toggle-highlighting') {
+    await updateSettings({ enabled: !settings.enabled });
+    await syncAllTabs();
+  }
+}
+
 // --- Event Listeners ---
+
+if (chrome.commands?.onCommand) {
+  chrome.commands.onCommand.addListener((command) => {
+    handleCommand(command).catch((error) => {
+      console.warn('[Highlight Noisy Tabs] Command failed:', command, error);
+    });
+  });
+}
 
 chrome.runtime.onInstalled.addListener(async () => {
   const existing = await chrome.storage.local.get(STORAGE_KEY);
@@ -904,6 +1104,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const tab = await chrome.tabs.get(message.tabId);
       await chrome.windows.update(tab.windowId, { focused: true });
       await chrome.tabs.update(tab.id, { active: true });
+      sendResponse({ ok: true });
+    })().catch((error) => sendResponse({ ok: false, error: String(error) }));
+    return true;
+  }
+
+  if (message.type === 'OPEN_SHORTCUTS_SETTINGS') {
+    (async () => {
+      const url = 'chrome://extensions/shortcuts';
+      const existing = await chrome.tabs.query({ url }).catch(() => []);
+      if (existing.length > 0 && existing[0].id != null) {
+        await chrome.windows.update(existing[0].windowId, { focused: true }).catch(() => {});
+        await chrome.tabs.update(existing[0].id, { active: true });
+      } else {
+        await chrome.tabs.create({ url });
+      }
       sendResponse({ ok: true });
     })().catch((error) => sendResponse({ ok: false, error: String(error) }));
     return true;
